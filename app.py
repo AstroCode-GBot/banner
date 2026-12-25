@@ -28,7 +28,7 @@ AVATAR_BASE_URL = "https://cdn.jsdelivr.net/gh/I-SHOW-AKIRU200/AKIRU-ICONS@main/
 FALLBACK_AVATAR_BASE_URL = "https://iconapi.wasmer.app"
 BANNER_BASE_URL = "https://kdhdsdf.vercel.app/banner"
 
-FONT_FILE = "arial_unicode_bold.otf"
+FONT_FILE = "Arial-Unicode-Bold.ttf"
 FONT_CHEROKEE = "NotoSansCherokee.ttf"
 
 FONT_CANDIDATES = [
