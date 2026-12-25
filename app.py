@@ -16,13 +16,6 @@ TARGET_HEIGHT = 512
 AVATAR_SIZE = 512
 BANNER_WIDTH = TARGET_WIDTH - AVATAR_SIZE  # 1536
 
-INFO_API_URL = "https://auraffxserverinfocheckerapi.onrender.com/api/player?uid="
-AVATAR_BASE_URL = "https://cdn.jsdelivr.net/gh/I-SHOW-AKIRU200/AKIRU-ICONS@main/ICONS"
-FALLBACK_AVATAR_BASE_URL = "https://iconapi.wasmer.app"
-BANNER_BASE_URL = "https://kdhdsdf.vercel.app/banner"
-
-LEVEL_FONT_FILE = "arial_unicode_bold.otf"
-
 # ================= Lifespan =================
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -38,6 +31,14 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+INFO_API_URL = "https://auraffxserverinfocheckerapi.onrender.com/api/player?uid="
+AVATAR_BASE_URL = "https://cdn.jsdelivr.net/gh/I-SHOW-AKIRU200/AKIRU-ICONS@main/ICONS"
+FALLBACK_AVATAR_BASE_URL = "https://iconapi.wasmer.app"
+BANNER_BASE_URL = "https://kdhdsdf.vercel.app/banner"
+
+FONT_FILE = "Arial-Unicode-Bold.ttf"
+FONT_CHEROKEE = "NotoSansCherokee.ttf"
+
 client = httpx.AsyncClient(
     headers={
         "User-Agent": (
@@ -50,28 +51,19 @@ client = httpx.AsyncClient(
 )
 
 process_pool = ThreadPoolExecutor(max_workers=4)
-_LEVEL_FONT_CACHE = {}
 
-def get_level_font(size: int):
-    if size in _LEVEL_FONT_CACHE:
-        return _LEVEL_FONT_CACHE[size]
-    candidates = [
-        os.path.join(os.path.dirname(__file__), LEVEL_FONT_FILE),
-        os.path.join(os.path.dirname(__file__), "fonts", LEVEL_FONT_FILE),
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        r"C:\Windows\Fonts\arialbd.ttf",
-    ]
-    for path in candidates:
-        if os.path.exists(path):
-            try:
-                font = ImageFont.truetype(path, size=size)
-                _LEVEL_FONT_CACHE[size] = font
-                return font
-            except Exception as e:
-                print(f"[FONT ERROR] {path}: {e}")
-    font = ImageFont.load_default()
-    _LEVEL_FONT_CACHE[size] = font
-    return font
+def load_unicode_font(size, font_file=FONT_FILE):
+    try:
+        base_dir = os.path.dirname(__file__)
+        for candidate in (
+            os.path.join(base_dir, font_file),
+            os.path.join(base_dir, "fonts", font_file),
+        ):
+            if os.path.exists(candidate):
+                return ImageFont.truetype(candidate, size)
+    except Exception as e:
+        print(f"[FONT ERROR] Could not load custom font {font_file}: {e}")
+    return ImageFont.load_default()
 
 def _clean_str(val):
     if val is None:
@@ -229,10 +221,10 @@ def process_banner_image(data, avatar_bytes, banner_bytes):
 
     draw = ImageDraw.Draw(combined)
 
-    # AccountName and GuildName intentionally skipped (no font rendering)
+    # AccountName and GuildName intentionally rendered without any font
+    font_level = load_unicode_font(115)
 
     # 4. Level Section: Aesthetic Transparent Blur
-    font_level = get_level_font(115)
     lvl_text = f"Lvl. {level}"
     bbox_lvl = draw.textbbox((0, 0), lvl_text, font=font_level)
     lw, lh = bbox_lvl[2] - bbox_lvl[0], bbox_lvl[3] - bbox_lvl[1]
@@ -251,14 +243,11 @@ def process_banner_image(data, avatar_bytes, banner_bytes):
     tx = rect_x1 + (box_w - lw) // 2
     ty = rect_y1 + (box_h - lh) // 2 - 15
 
-    draw.text(
-        (tx, ty),
-        lvl_text,
-        font=font_level,
-        fill="white",
-        stroke_width=3,
-        stroke_fill="black",
-    )
+    s_val = 3
+    for dx in range(-s_val, s_val + 1):
+        for dy in range(-s_val, s_val + 1):
+            draw.text((tx + dx, ty + dy), lvl_text, font=font_level, fill="black")
+    draw.text((tx, ty), lvl_text, font=font_level, fill="white")
 
     img_io = io.BytesIO()
     combined.save(img_io, "PNG")
