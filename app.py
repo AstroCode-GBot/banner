@@ -11,6 +11,11 @@ from fastapi import FastAPI, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
+try:
+    from fontTools.ttLib import TTFont
+except Exception:
+    TTFont = None
+
 # ================= ADJUSTMENT SETTINGS =================
 TARGET_WIDTH = 2048
 TARGET_HEIGHT = 512
@@ -35,6 +40,19 @@ FONT_CANDIDATES = [
     "seguisym.ttf",
     "seguiemj.ttf",
 ]
+
+# Free Fire stylized / combining / symbol replacements for missing glyphs
+FF_GLYPH_MAP = {
+    "\u3164": " ",      # Hangul filler
+    "\u200b": "",       # zero-width space
+    "\ufeff": "",       # BOM
+    "\u2500": "-",      # box drawing horizontal
+    "\u23e4": "/",      # trapezium
+    "\u035f": "_",      # combining double macron below
+    "\u1abf": "",       # combining Latin small letter w below
+    "\u1adf": "",       # combining Latin small letter x below
+    "\uf8ff": "",       # Apple logo private-use fallback
+}
 
 # ================= Lifespan =================
 @asynccontextmanager
@@ -64,11 +82,15 @@ client = httpx.AsyncClient(
 
 process_pool = ThreadPoolExecutor(max_workers=4)
 _FONT_CACHE = {}
+_CMAP_CACHE = {}
 
 def _resolve_font_path(font_file: str):
+    base_dir = os.path.dirname(__file__)
     candidates = [
-        os.path.join(os.path.dirname(__file__), font_file),
-        os.path.join(os.path.dirname(__file__), "fonts", font_file),
+        os.path.join(base_dir, font_file),
+        os.path.join(base_dir, "fonts", font_file),
+        f"/usr/share/fonts/truetype/dejavu/{font_file}",
+        f"/usr/share/fonts/truetype/noto/{font_file}",
     ]
     for p in candidates:
         if os.path.exists(p):
@@ -91,7 +113,29 @@ def get_font(size: int, font_file: str = FONT_FILE):
     _FONT_CACHE[key] = font
     return font
 
-def font_has_glyph(font, ch: str) -> bool:
+def get_font_cmap(font_file: str) -> set | None:
+    if font_file in _CMAP_CACHE:
+        return _CMAP_CACHE[font_file]
+    path = _resolve_font_path(font_file)
+    if not path or TTFont is None:
+        _CMAP_CACHE[font_file] = None
+        return None
+    try:
+        tt = TTFont(path, fontNumber=0, lazy=True)
+        cmap = tt.getBestCmap() or {}
+        codepoints = set(cmap.keys())
+        tt.close()
+        _CMAP_CACHE[font_file] = codepoints
+        return codepoints
+    except Exception:
+        _CMAP_CACHE[font_file] = None
+        return None
+
+def font_has_glyph(font, font_file: str, ch: str) -> bool:
+    cp = ord(ch)
+    cmap = get_font_cmap(font_file)
+    if cmap is not None:
+        return cp in cmap
     if not hasattr(font, "getmask"):
         return True
     try:
@@ -103,12 +147,26 @@ def font_has_glyph(font, ch: str) -> bool:
     except Exception:
         return False
 
+def normalize_ff_text(text: str) -> str:
+    text = unicodedata.normalize("NFC", text)
+    for k, v in FF_GLYPH_MAP.items():
+        text = text.replace(k, v)
+    out = []
+    for ch in text:
+        # Convert stylized compatibility/math letters if no font has them
+        if unicodedata.category(ch).startswith("L"):
+            compat = unicodedata.normalize("NFKC", ch)
+            out.append(compat if compat else ch)
+        else:
+            out.append(ch)
+    return "".join(out)
+
 def pick_font_for_char(ch: str, size: int, preferred_fonts: list):
     if unicodedata.category(ch).startswith("M"):
         return get_font(size, preferred_fonts[0])
     for fname in preferred_fonts:
         f = get_font(size, fname)
-        if font_has_glyph(f, ch):
+        if font_has_glyph(f, fname, ch):
             return f
     return get_font(size, preferred_fonts[-1])
 
@@ -121,8 +179,7 @@ def draw_text_fallback(
     stroke: int,
     preferred_fonts: list,
 ):
-    text = unicodedata.normalize("NFC", text)
-    text = text.replace("\u3164", " ").replace("\u200b", "").replace("\ufeff", "")
+    text = normalize_ff_text(text)
 
     clusters = []
     for ch in text:
@@ -134,6 +191,9 @@ def draw_text_fallback(
     cx = float(x)
     for cluster in clusters:
         base = cluster[0]
+        if base.isspace():
+            cx += size * 0.35
+            continue
         font = pick_font_for_char(base, size, preferred_fonts)
         try:
             draw.text(
@@ -147,7 +207,8 @@ def draw_text_fallback(
             adv = font.getlength(cluster) if hasattr(font, "getlength") else (size * 0.6)
             cx += max(float(adv), 12.0)
         except Exception:
-            draw.text((cx, y), "?", font=font, fill="white")
+            fallback_font = get_font(size, "DejaVuSans.ttf")
+            draw.text((cx, y), base, font=fallback_font, fill="white")
             cx += size * 0.5
 
 def _clean_str(val):
@@ -177,7 +238,6 @@ def extract_player_fields(data: dict) -> dict:
     acc_info = raw_data.get("AccountInfo") if isinstance(raw_data.get("AccountInfo"), dict) else {}
     eq_info = raw_data.get("EquippedItemsInfo") if isinstance(raw_data.get("EquippedItemsInfo"), dict) else {}
     guild_info = raw_data.get("GuildInfo") if isinstance(raw_data.get("GuildInfo"), dict) else {}
-    br_info = data.get("battle_royale") if isinstance(data.get("battle_royale"), dict) else {}
 
     avatar_id = (
         _clean_str(data.get("equipped_avatar_id"))
@@ -216,25 +276,12 @@ def extract_player_fields(data: dict) -> dict:
         or ""
     )
 
-    likes = (
-        _clean_str(data.get("likes"))
-        or _clean_str(player.get("likes"))
-        or _clean_str(acc_info.get("AccountLikes"))
-        or "0"
-    )
-
-    region = _clean_str(data.get("region")) or _clean_str(player.get("region")) or ""
-    br_tier = _clean_str(br_info.get("tier")) or ""
-
     return {
         "avatar_id": avatar_id,
         "banner_id": banner_id,
         "AccountName": account_name,
         "AccountLevel": account_level,
         "GuildName": guild_name,
-        "Likes": likes,
-        "Region": region,
-        "BRTier": br_tier,
     }
 
 async def fetch_image_bytes(item_id):
@@ -290,9 +337,6 @@ def process_banner_image(data, avatar_bytes, banner_bytes):
     level = str(data.get("AccountLevel", "0"))
     name = str(data.get("AccountName", "Unknown"))
     guild = str(data.get("GuildName", ""))
-    likes = str(data.get("Likes", "0"))
-    region = str(data.get("Region", ""))
-    br_tier = str(data.get("BRTier", ""))
 
     # 1. Avatar: Crop to visible and Zoom
     bbox = avatar_raw.getbbox()
@@ -330,17 +374,8 @@ def process_banner_image(data, avatar_bytes, banner_bytes):
     ]
     text_margin = 80
     draw_text_fallback(draw, AVATAR_SIZE + text_margin, 50, name, 140, 6, preferred_large)
-
-    sub_parts = []
     if guild:
-        sub_parts.append(guild)
-    if region:
-        sub_parts.append(region)
-    if br_tier:
-        sub_parts.append(br_tier)
-    sub_parts.append(f"♥ {likes}")
-    subtitle = "  •  ".join(sub_parts)
-    draw_text_fallback(draw, AVATAR_SIZE + text_margin, 260, subtitle, 88, 5, preferred_large)
+        draw_text_fallback(draw, AVATAR_SIZE + text_margin, 260, guild, 100, 5, preferred_large)
 
     # 4. Level Section: Aesthetic Transparent Blur
     font_level = get_font(115, FONT_FILE)
