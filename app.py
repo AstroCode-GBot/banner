@@ -1,4 +1,5 @@
 import asyncio
+import glob
 import io
 import json
 import os
@@ -41,18 +42,25 @@ FONT_CANDIDATES = [
     "seguiemj.ttf",
 ]
 
-# Free Fire stylized / combining / symbol replacements for missing glyphs
 FF_GLYPH_MAP = {
-    "\u3164": " ",      # Hangul filler
-    "\u200b": "",       # zero-width space
-    "\ufeff": "",       # BOM
-    "\u2500": "-",      # box drawing horizontal
-    "\u23e4": "/",      # trapezium
-    "\u035f": "_",      # combining double macron below
-    "\u1abf": "",       # combining Latin small letter w below
-    "\u1adf": "",       # combining Latin small letter x below
-    "\uf8ff": "",       # Apple logo private-use fallback
+    "\u3164": " ",
+    "\u200b": "",
+    "\ufeff": "",
+    "\u2500": "-",
+    "\u23e4": "/",
+    "\u035f": "_",
+    "\u1abf": "",
+    "\u1adf": "",
+    "\uf8ff": "",
 }
+
+SYSTEM_FONT_DIRS = [
+    os.path.dirname(__file__),
+    os.path.join(os.path.dirname(__file__), "fonts"),
+    "/usr/share/fonts",
+    "/usr/local/share/fonts",
+    r"C:\Windows\Fonts",
+]
 
 # ================= Lifespan =================
 @asynccontextmanager
@@ -84,18 +92,34 @@ process_pool = ThreadPoolExecutor(max_workers=4)
 _FONT_CACHE = {}
 _CMAP_CACHE = {}
 
+def discover_ttf_fonts() -> list:
+    found = []
+    for base in SYSTEM_FONT_DIRS:
+        if not base or not os.path.isdir(base):
+            continue
+        for ext in ("*.ttf", "*.otf"):
+            found.extend(glob.glob(os.path.join(base, "**", ext), recursive=True))
+    seen = set()
+    uniq = []
+    for p in found:
+        rp = os.path.abspath(p)
+        if rp not in seen:
+            seen.add(rp)
+            uniq.append(rp)
+    return uniq
+
+_DISCOVERED_FONTS = discover_ttf_fonts()
+
 def _resolve_font_path(font_file: str):
-    base_dir = os.path.dirname(__file__)
-    candidates = [
-        os.path.join(base_dir, font_file),
-        os.path.join(base_dir, "fonts", font_file),
-        f"/usr/share/fonts/truetype/dejavu/{font_file}",
-        f"/usr/share/fonts/truetype/noto/{font_file}",
-    ]
-    for p in candidates:
+    for base in SYSTEM_FONT_DIRS[:2]:
+        p = os.path.join(base, font_file)
         if os.path.exists(p):
             return p
-    return None
+    target = font_file.lower()
+    for p in _DISCOVERED_FONTS:
+        if os.path.basename(p).lower() == target:
+            return p
+    return _DISCOVERED_FONTS[0] if _DISCOVERED_FONTS else None
 
 def get_font(size: int, font_file: str = FONT_FILE):
     key = (font_file, size)
@@ -104,16 +128,23 @@ def get_font(size: int, font_file: str = FONT_FILE):
     path = _resolve_font_path(font_file)
     if path:
         try:
-            font = ImageFont.truetype(path, size)
+            font = ImageFont.truetype(path, size=size)
             _FONT_CACHE[key] = font
             return font
         except Exception as e:
-            print(f"[FONT ERROR] {font_file}: {e}")
+            print(f"[FONT ERROR] {path}: {e}")
+    for p in _DISCOVERED_FONTS:
+        try:
+            font = ImageFont.truetype(p, size=size)
+            _FONT_CACHE[key] = font
+            return font
+        except Exception:
+            continue
     font = ImageFont.load_default()
     _FONT_CACHE[key] = font
     return font
 
-def get_font_cmap(font_file: str) -> set | None:
+def get_font_cmap(font_file: str):
     if font_file in _CMAP_CACHE:
         return _CMAP_CACHE[font_file]
     path = _resolve_font_path(font_file)
@@ -153,7 +184,6 @@ def normalize_ff_text(text: str) -> str:
         text = text.replace(k, v)
     out = []
     for ch in text:
-        # Convert stylized compatibility/math letters if no font has them
         if unicodedata.category(ch).startswith("L"):
             compat = unicodedata.normalize("NFKC", ch)
             out.append(compat if compat else ch)
@@ -377,7 +407,7 @@ def process_banner_image(data, avatar_bytes, banner_bytes):
     if guild:
         draw_text_fallback(draw, AVATAR_SIZE + text_margin, 260, guild, 100, 5, preferred_large)
 
-    # 4. Level Section: Aesthetic Transparent Blur
+    # 4. Level Section: Aesthetic Transparent Blur (single clean draw)
     font_level = get_font(115, FONT_FILE)
     lvl_text = f"Lvl. {level}"
     bbox_lvl = draw.textbbox((0, 0), lvl_text, font=font_level)
@@ -441,7 +471,7 @@ async def get_banner(uid: str):
     return Response(
         content=img_io.getvalue(),
         media_type="image/png",
-        headers={"Cache-Control": "public, max-age=300"},
+        headers={"Cache-Control": "no-store, must-revalidate"},
     )
 
 if __name__ == "__main__":
