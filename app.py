@@ -30,7 +30,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-INFO_API_URL = "https://atozinfo.vercel.app/info?uid="
+INFO_API_URL = "https://auraffxserverinfocheckerapi.onrender.com/api/player?uid="
 # Avatar API: https://iconapi.wasmer.app/{id}
 IMAGE_BASE_URL = "https://iconapi.wasmer.app"
 FONT_FILE = "arial_unicode_bold.otf"
