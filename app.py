@@ -1,9 +1,7 @@
 import asyncio
-import glob
 import io
 import json
 import os
-import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 
@@ -11,11 +9,6 @@ import httpx
 from fastapi import FastAPI, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
-
-try:
-    from fontTools.ttLib import TTFont
-except Exception:
-    TTFont = None
 
 # ================= ADJUSTMENT SETTINGS =================
 TARGET_WIDTH = 2048
@@ -28,39 +21,7 @@ AVATAR_BASE_URL = "https://cdn.jsdelivr.net/gh/I-SHOW-AKIRU200/AKIRU-ICONS@main/
 FALLBACK_AVATAR_BASE_URL = "https://iconapi.wasmer.app"
 BANNER_BASE_URL = "https://kdhdsdf.vercel.app/banner"
 
-FONT_FILE = "Arial-Unicode-Bold.ttf"
-FONT_CHEROKEE = "NotoSansCherokee.ttf"
-
-FONT_CANDIDATES = [
-    "Arial-Unicode-Bold.ttf",
-    "NotoSansCherokee.ttf",
-    "NotoSansSymbols2-Regular.ttf",
-    "NotoSansMath-Regular.ttf",
-    "DejaVuSans.ttf",
-    "NotoSansBengali-Regular.ttf",
-    "seguisym.ttf",
-    "seguiemj.ttf",
-]
-
-FF_GLYPH_MAP = {
-    "\u3164": " ",
-    "\u200b": "",
-    "\ufeff": "",
-    "\u2500": "-",
-    "\u23e4": "/",
-    "\u035f": "_",
-    "\u1abf": "",
-    "\u1adf": "",
-    "\uf8ff": "",
-}
-
-SYSTEM_FONT_DIRS = [
-    os.path.dirname(__file__),
-    os.path.join(os.path.dirname(__file__), "fonts"),
-    "/usr/share/fonts",
-    "/usr/local/share/fonts",
-    r"C:\Windows\Fonts",
-]
+LEVEL_FONT_FILE = "arial_unicode_bold.otf"
 
 # ================= Lifespan =================
 @asynccontextmanager
@@ -89,157 +50,28 @@ client = httpx.AsyncClient(
 )
 
 process_pool = ThreadPoolExecutor(max_workers=4)
-_FONT_CACHE = {}
-_CMAP_CACHE = {}
+_LEVEL_FONT_CACHE = {}
 
-def discover_ttf_fonts() -> list:
-    found = []
-    for base in SYSTEM_FONT_DIRS:
-        if not base or not os.path.isdir(base):
-            continue
-        for ext in ("*.ttf", "*.otf"):
-            found.extend(glob.glob(os.path.join(base, "**", ext), recursive=True))
-    seen = set()
-    uniq = []
-    for p in found:
-        rp = os.path.abspath(p)
-        if rp not in seen:
-            seen.add(rp)
-            uniq.append(rp)
-    return uniq
-
-_DISCOVERED_FONTS = discover_ttf_fonts()
-
-def _resolve_font_path(font_file: str):
-    for base in SYSTEM_FONT_DIRS[:2]:
-        p = os.path.join(base, font_file)
-        if os.path.exists(p):
-            return p
-    target = font_file.lower()
-    for p in _DISCOVERED_FONTS:
-        if os.path.basename(p).lower() == target:
-            return p
-    return _DISCOVERED_FONTS[0] if _DISCOVERED_FONTS else None
-
-def get_font(size: int, font_file: str = FONT_FILE):
-    key = (font_file, size)
-    if key in _FONT_CACHE:
-        return _FONT_CACHE[key]
-    path = _resolve_font_path(font_file)
-    if path:
-        try:
-            font = ImageFont.truetype(path, size=size)
-            _FONT_CACHE[key] = font
-            return font
-        except Exception as e:
-            print(f"[FONT ERROR] {path}: {e}")
-    for p in _DISCOVERED_FONTS:
-        try:
-            font = ImageFont.truetype(p, size=size)
-            _FONT_CACHE[key] = font
-            return font
-        except Exception:
-            continue
+def get_level_font(size: int):
+    if size in _LEVEL_FONT_CACHE:
+        return _LEVEL_FONT_CACHE[size]
+    candidates = [
+        os.path.join(os.path.dirname(__file__), LEVEL_FONT_FILE),
+        os.path.join(os.path.dirname(__file__), "fonts", LEVEL_FONT_FILE),
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        r"C:\Windows\Fonts\arialbd.ttf",
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            try:
+                font = ImageFont.truetype(path, size=size)
+                _LEVEL_FONT_CACHE[size] = font
+                return font
+            except Exception as e:
+                print(f"[FONT ERROR] {path}: {e}")
     font = ImageFont.load_default()
-    _FONT_CACHE[key] = font
+    _LEVEL_FONT_CACHE[size] = font
     return font
-
-def get_font_cmap(font_file: str):
-    if font_file in _CMAP_CACHE:
-        return _CMAP_CACHE[font_file]
-    path = _resolve_font_path(font_file)
-    if not path or TTFont is None:
-        _CMAP_CACHE[font_file] = None
-        return None
-    try:
-        tt = TTFont(path, fontNumber=0, lazy=True)
-        cmap = tt.getBestCmap() or {}
-        codepoints = set(cmap.keys())
-        tt.close()
-        _CMAP_CACHE[font_file] = codepoints
-        return codepoints
-    except Exception:
-        _CMAP_CACHE[font_file] = None
-        return None
-
-def font_has_glyph(font, font_file: str, ch: str) -> bool:
-    cp = ord(ch)
-    cmap = get_font_cmap(font_file)
-    if cmap is not None:
-        return cp in cmap
-    if not hasattr(font, "getmask"):
-        return True
-    try:
-        mask = font.getmask(ch, mode="L")
-        if mask.size == (0, 0):
-            return False
-        bbox = font.getbbox(ch)
-        return bool(bbox and (bbox[2] - bbox[0]) > 0 and (bbox[3] - bbox[1]) > 0)
-    except Exception:
-        return False
-
-def normalize_ff_text(text: str) -> str:
-    text = unicodedata.normalize("NFC", text)
-    for k, v in FF_GLYPH_MAP.items():
-        text = text.replace(k, v)
-    out = []
-    for ch in text:
-        if unicodedata.category(ch).startswith("L"):
-            compat = unicodedata.normalize("NFKC", ch)
-            out.append(compat if compat else ch)
-        else:
-            out.append(ch)
-    return "".join(out)
-
-def pick_font_for_char(ch: str, size: int, preferred_fonts: list):
-    if unicodedata.category(ch).startswith("M"):
-        return get_font(size, preferred_fonts[0])
-    for fname in preferred_fonts:
-        f = get_font(size, fname)
-        if font_has_glyph(f, fname, ch):
-            return f
-    return get_font(size, preferred_fonts[-1])
-
-def draw_text_fallback(
-    draw: ImageDraw.ImageDraw,
-    x: int,
-    y: int,
-    text: str,
-    size: int,
-    stroke: int,
-    preferred_fonts: list,
-):
-    text = normalize_ff_text(text)
-
-    clusters = []
-    for ch in text:
-        if unicodedata.category(ch).startswith("M") and clusters:
-            clusters[-1] += ch
-        else:
-            clusters.append(ch)
-
-    cx = float(x)
-    for cluster in clusters:
-        base = cluster[0]
-        if base.isspace():
-            cx += size * 0.35
-            continue
-        font = pick_font_for_char(base, size, preferred_fonts)
-        try:
-            draw.text(
-                (cx, y),
-                cluster,
-                font=font,
-                fill="white",
-                stroke_width=stroke,
-                stroke_fill="black",
-            )
-            adv = font.getlength(cluster) if hasattr(font, "getlength") else (size * 0.6)
-            cx += max(float(adv), 12.0)
-        except Exception:
-            fallback_font = get_font(size, "DejaVuSans.ttf")
-            draw.text((cx, y), base, font=fallback_font, fill="white")
-            cx += size * 0.5
 
 def _clean_str(val):
     if val is None:
@@ -365,8 +197,6 @@ def process_banner_image(data, avatar_bytes, banner_bytes):
     banner_raw = bytes_to_image(banner_bytes, BANNER_WIDTH, TARGET_HEIGHT, color=(30, 30, 30, 255))
 
     level = str(data.get("AccountLevel", "0"))
-    name = str(data.get("AccountName", "Unknown"))
-    guild = str(data.get("GuildName", ""))
 
     # 1. Avatar: Crop to visible and Zoom
     bbox = avatar_raw.getbbox()
@@ -399,16 +229,10 @@ def process_banner_image(data, avatar_bytes, banner_bytes):
 
     draw = ImageDraw.Draw(combined)
 
-    preferred_large = [FONT_FILE, FONT_CHEROKEE] + [
-        f for f in FONT_CANDIDATES if f not in (FONT_FILE, FONT_CHEROKEE)
-    ]
-    text_margin = 80
-    draw_text_fallback(draw, AVATAR_SIZE + text_margin, 50, name, 140, 6, preferred_large)
-    if guild:
-        draw_text_fallback(draw, AVATAR_SIZE + text_margin, 260, guild, 100, 5, preferred_large)
+    # AccountName and GuildName intentionally skipped (no font rendering)
 
-    # 4. Level Section: Aesthetic Transparent Blur (single clean draw)
-    font_level = get_font(115, FONT_FILE)
+    # 4. Level Section: Aesthetic Transparent Blur
+    font_level = get_level_font(115)
     lvl_text = f"Lvl. {level}"
     bbox_lvl = draw.textbbox((0, 0), lvl_text, font=font_level)
     lw, lh = bbox_lvl[2] - bbox_lvl[0], bbox_lvl[3] - bbox_lvl[1]
