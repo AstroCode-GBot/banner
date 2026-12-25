@@ -189,6 +189,8 @@ def process_banner_image(data, avatar_bytes, banner_bytes):
     banner_raw = bytes_to_image(banner_bytes, BANNER_WIDTH, TARGET_HEIGHT, color=(30, 30, 30, 255))
 
     level = str(data.get("AccountLevel", "0"))
+    name = str(data.get("AccountName", "Unknown"))
+    guild = str(data.get("GuildName", ""))
 
     # 1. Avatar: Crop to visible and Zoom
     bbox = avatar_raw.getbbox()
@@ -221,8 +223,31 @@ def process_banner_image(data, avatar_bytes, banner_bytes):
 
     draw = ImageDraw.Draw(combined)
 
-    # AccountName and GuildName intentionally rendered without any font
+    # Fonts
+    font_large = load_unicode_font(140)
+    font_large_cherokee = load_unicode_font(140, FONT_CHEROKEE)
+    font_small = load_unicode_font(100)
+    font_small_cherokee = load_unicode_font(100, FONT_CHEROKEE)
     font_level = load_unicode_font(115)
+
+    def is_cherokee(c):
+        return 0x13A0 <= ord(c) <= 0x13FF or 0xAB70 <= ord(c) <= 0xABBF
+
+    def draw_text(x, y, text, f_main, f_alt, stroke):
+        cx = x
+        for ch in text:
+            f = f_alt if is_cherokee(ch) else f_main
+            for dx in range(-stroke, stroke + 1):
+                for dy in range(-stroke, stroke + 1):
+                    draw.text((cx + dx, y + dy), ch, font=f, fill="black")
+            draw.text((cx, y), ch, font=f, fill="white")
+            cx += f.getlength(ch)
+
+    # Name and Guild directly from API
+    text_margin = 80
+    draw_text(AVATAR_SIZE + text_margin, 50, name, font_large, font_large_cherokee, 6)
+    if guild:
+        draw_text(AVATAR_SIZE + text_margin, 260, guild, font_small, font_small_cherokee, 5)
 
     # 4. Level Section: Aesthetic Transparent Blur
     lvl_text = f"Lvl. {level}"
