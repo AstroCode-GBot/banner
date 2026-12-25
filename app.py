@@ -2,6 +2,7 @@ import asyncio
 import io
 import json
 import os
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 
@@ -15,6 +16,25 @@ TARGET_WIDTH = 2048
 TARGET_HEIGHT = 512
 AVATAR_SIZE = 512
 BANNER_WIDTH = TARGET_WIDTH - AVATAR_SIZE  # 1536
+
+INFO_API_URL = "https://auraffxserverinfocheckerapi.onrender.com/api/player?uid="
+AVATAR_BASE_URL = "https://cdn.jsdelivr.net/gh/I-SHOW-AKIRU200/AKIRU-ICONS@main/ICONS"
+FALLBACK_AVATAR_BASE_URL = "https://iconapi.wasmer.app"
+BANNER_BASE_URL = "https://kdhdsdf.vercel.app/banner"
+
+FONT_FILE = "arial_unicode_bold.otf"
+FONT_CHEROKEE = "NotoSansCherokee.ttf"
+
+FONT_CANDIDATES = [
+    "arial_unicode_bold.otf",
+    "NotoSansCherokee.ttf",
+    "NotoSansSymbols2-Regular.ttf",
+    "NotoSansMath-Regular.ttf",
+    "DejaVuSans.ttf",
+    "NotoSansBengali-Regular.ttf",
+    "seguisym.ttf",
+    "seguiemj.ttf",
+]
 
 # ================= Lifespan =================
 @asynccontextmanager
@@ -31,12 +51,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-INFO_API_URL = "https://auraffxserverinfocheckerapi.onrender.com/api/player?uid="
-# Avatar API: https://iconapi.wasmer.app/{id}
-IMAGE_BASE_URL = "https://iconapi.wasmer.app"
-FONT_FILE = "arial_unicode_bold.otf"
-FONT_CHEROKEE = "NotoSansCherokee.ttf"
-
 client = httpx.AsyncClient(
     headers={
         "User-Agent": (
@@ -49,21 +63,98 @@ client = httpx.AsyncClient(
 )
 
 process_pool = ThreadPoolExecutor(max_workers=4)
+_FONT_CACHE = {}
 
-def load_unicode_font(size, font_file=FONT_FILE):
+def _resolve_font_path(font_file: str):
+    candidates = [
+        os.path.join(os.path.dirname(__file__), font_file),
+        os.path.join(os.path.dirname(__file__), "fonts", font_file),
+    ]
+    for p in candidates:
+        if os.path.exists(p):
+            return p
+    return None
+
+def get_font(size: int, font_file: str = FONT_FILE):
+    key = (font_file, size)
+    if key in _FONT_CACHE:
+        return _FONT_CACHE[key]
+    path = _resolve_font_path(font_file)
+    if path:
+        try:
+            font = ImageFont.truetype(path, size)
+            _FONT_CACHE[key] = font
+            return font
+        except Exception as e:
+            print(f"[FONT ERROR] {font_file}: {e}")
+    font = ImageFont.load_default()
+    _FONT_CACHE[key] = font
+    return font
+
+def font_has_glyph(font, ch: str) -> bool:
+    if not hasattr(font, "getmask"):
+        return True
     try:
-        font_path = os.path.join(os.path.dirname(__file__), font_file)
-        if os.path.exists(font_path):
-            return ImageFont.truetype(font_path, size)
-    except Exception as e:
-        print(f"[FONT ERROR] Could not load custom font {font_file}: {e}")
-    return ImageFont.load_default()
+        mask = font.getmask(ch, mode="L")
+        if mask.size == (0, 0):
+            return False
+        bbox = font.getbbox(ch)
+        return bool(bbox and (bbox[2] - bbox[0]) > 0 and (bbox[3] - bbox[1]) > 0)
+    except Exception:
+        return False
 
-def _clean_id(val):
+def pick_font_for_char(ch: str, size: int, preferred_fonts: list):
+    if unicodedata.category(ch).startswith("M"):
+        return get_font(size, preferred_fonts[0])
+    for fname in preferred_fonts:
+        f = get_font(size, fname)
+        if font_has_glyph(f, ch):
+            return f
+    return get_font(size, preferred_fonts[-1])
+
+def draw_text_fallback(
+    draw: ImageDraw.ImageDraw,
+    x: int,
+    y: int,
+    text: str,
+    size: int,
+    stroke: int,
+    preferred_fonts: list,
+):
+    text = unicodedata.normalize("NFC", text)
+    text = text.replace("\u3164", " ").replace("\u200b", "").replace("\ufeff", "")
+
+    clusters = []
+    for ch in text:
+        if unicodedata.category(ch).startswith("M") and clusters:
+            clusters[-1] += ch
+        else:
+            clusters.append(ch)
+
+    cx = float(x)
+    for cluster in clusters:
+        base = cluster[0]
+        font = pick_font_for_char(base, size, preferred_fonts)
+        try:
+            draw.text(
+                (cx, y),
+                cluster,
+                font=font,
+                fill="white",
+                stroke_width=stroke,
+                stroke_fill="black",
+            )
+            adv = font.getlength(cluster) if hasattr(font, "getlength") else (size * 0.6)
+            cx += max(float(adv), 12.0)
+        except Exception:
+            draw.text((cx, y), "?", font=font, fill="white")
+            cx += size * 0.5
+
+def _clean_str(val):
     if val is None:
         return None
     s = str(val).strip()
-    if s in ("", "0", "None", "null"):
+    if s in ("", "0", "None", "null", "NULL"):
         return None
     return s
 
@@ -86,83 +177,97 @@ def extract_player_fields(data: dict) -> dict:
     acc_info = raw_data.get("AccountInfo") if isinstance(raw_data.get("AccountInfo"), dict) else {}
     eq_info = raw_data.get("EquippedItemsInfo") if isinstance(raw_data.get("EquippedItemsInfo"), dict) else {}
     guild_info = raw_data.get("GuildInfo") if isinstance(raw_data.get("GuildInfo"), dict) else {}
+    br_info = data.get("battle_royale") if isinstance(data.get("battle_royale"), dict) else {}
 
     avatar_id = (
-        _clean_id(eq_info.get("EquippedAvatarId"))
-        or _clean_id(data.get("equipped_avatar_id"))
-        or _clean_id(equipment.get("avatar_id"))
-        or _clean_id(data.get("avatar_id"))
-        or _clean_id(player.get("avatar_id"))
+        _clean_str(data.get("equipped_avatar_id"))
+        or _clean_str(eq_info.get("EquippedAvatarId"))
+        or _clean_str(equipment.get("avatar_id"))
+        or _clean_str(data.get("avatar_id"))
+        or _clean_str(player.get("avatar_id"))
     )
 
     banner_id = (
-        _clean_id(eq_info.get("EquippedBannerId"))
-        or _clean_id(data.get("equipped_banner_id"))
-        or _clean_id(equipment.get("banner_id"))
-        or _clean_id(data.get("banner_id"))
-        or _clean_id(player.get("banner_id"))
+        _clean_str(data.get("equipped_banner_id"))
+        or _clean_str(eq_info.get("EquippedBannerId"))
+        or _clean_str(equipment.get("banner_id"))
+        or _clean_str(data.get("banner_id"))
+        or _clean_str(player.get("banner_id"))
     )
 
     account_name = (
-        acc_info.get("AccountName")
-        or data.get("name")
-        or player.get("name")
+        _clean_str(data.get("name"))
+        or _clean_str(player.get("name"))
+        or _clean_str(acc_info.get("AccountName"))
         or "Unknown"
     )
 
     account_level = (
-        acc_info.get("AccountLevel")
-        or data.get("level")
-        or player.get("level")
+        _clean_str(data.get("level"))
+        or _clean_str(player.get("level"))
+        or _clean_str(acc_info.get("AccountLevel"))
         or "0"
     )
 
     guild_name = (
-        guild_info.get("GuildName")
-        or data.get("guild_name")
-        or guild.get("name")
+        _clean_str(guild_info.get("GuildName"))
+        or _clean_str(data.get("guild_name"))
+        or _clean_str(guild.get("name"))
         or ""
     )
-    if str(guild_name).strip() in ("None", "null"):
-        guild_name = ""
+
+    likes = (
+        _clean_str(data.get("likes"))
+        or _clean_str(player.get("likes"))
+        or _clean_str(acc_info.get("AccountLikes"))
+        or "0"
+    )
+
+    region = _clean_str(data.get("region")) or _clean_str(player.get("region")) or ""
+    br_tier = _clean_str(br_info.get("tier")) or ""
 
     return {
         "avatar_id": avatar_id,
         "banner_id": banner_id,
-        "AccountName": str(account_name),
-        "AccountLevel": str(account_level),
-        "GuildName": str(guild_name),
+        "AccountName": account_name,
+        "AccountLevel": account_level,
+        "GuildName": guild_name,
+        "Likes": likes,
+        "Region": region,
+        "BRTier": br_tier,
     }
 
 async def fetch_image_bytes(item_id):
-    clean_id = _clean_id(item_id)
+    clean_id = _clean_str(item_id)
     if not clean_id:
         return None
-    url = f"{IMAGE_BASE_URL}/{clean_id}"
-    try:
-        resp = await client.get(url)
-        if resp.status_code == 200:
-            return resp.content
-    except Exception as e:
-        print(f"DEBUG: Error fetching image {clean_id}: {e}")
+
+    urls = [
+        f"{AVATAR_BASE_URL}/{clean_id}.png",
+        f"{FALLBACK_AVATAR_BASE_URL}/{clean_id}",
+    ]
+    for url in urls:
+        try:
+            resp = await client.get(url)
+            content_type = resp.headers.get("content-type", "").lower()
+            if resp.status_code == 200 and resp.content and content_type.startswith("image/"):
+                return resp.content
+        except Exception as e:
+            print(f"DEBUG: Error fetching avatar from {url}: {e}")
     return None
 
 async def fetch_banner_bytes(banner_id):
     default_path = os.path.join(os.path.dirname(__file__), "default.png")
-    clean_id = _clean_id(banner_id)
-    if not clean_id:
-        if os.path.exists(default_path):
-            with open(default_path, "rb") as f:
-                return f.read()
-        return None
-
-    url = f"https://kdhdsdf.vercel.app/banner/{clean_id}.png"
-    try:
-        resp = await client.get(url)
-        if resp.status_code == 200:
-            return resp.content
-    except Exception as e:
-        print(f"DEBUG: Error fetching banner {clean_id}: {e}")
+    clean_id = _clean_str(banner_id)
+    if clean_id:
+        url = f"{BANNER_BASE_URL}/{clean_id}.png"
+        try:
+            resp = await client.get(url)
+            content_type = resp.headers.get("content-type", "").lower()
+            if resp.status_code == 200 and resp.content and content_type.startswith("image/"):
+                return resp.content
+        except Exception as e:
+            print(f"DEBUG: Error fetching banner {clean_id}: {e}")
 
     if os.path.exists(default_path):
         with open(default_path, "rb") as f:
@@ -183,8 +288,11 @@ def process_banner_image(data, avatar_bytes, banner_bytes):
     banner_raw = bytes_to_image(banner_bytes, BANNER_WIDTH, TARGET_HEIGHT, color=(30, 30, 30, 255))
 
     level = str(data.get("AccountLevel", "0"))
-    name = data.get("AccountName", "Unknown")
-    guild = data.get("GuildName", "")
+    name = str(data.get("AccountName", "Unknown"))
+    guild = str(data.get("GuildName", ""))
+    likes = str(data.get("Likes", "0"))
+    region = str(data.get("Region", ""))
+    br_tier = str(data.get("BRTier", ""))
 
     # 1. Avatar: Crop to visible and Zoom
     bbox = avatar_raw.getbbox()
@@ -217,33 +325,25 @@ def process_banner_image(data, avatar_bytes, banner_bytes):
 
     draw = ImageDraw.Draw(combined)
 
-    # Fonts
-    font_large = load_unicode_font(140)
-    font_large_cherokee = load_unicode_font(140, FONT_CHEROKEE)
-    font_small = load_unicode_font(100)
-    font_small_cherokee = load_unicode_font(100, FONT_CHEROKEE)
-    font_level = load_unicode_font(115)
-
-    def is_cherokee(c):
-        return 0x13A0 <= ord(c) <= 0x13FF or 0xAB70 <= ord(c) <= 0xABBF
-
-    def draw_text(x, y, text, f_main, f_alt, stroke):
-        cx = x
-        for ch in text:
-            f = f_alt if is_cherokee(ch) else f_main
-            for dx in range(-stroke, stroke + 1):
-                for dy in range(-stroke, stroke + 1):
-                    draw.text((cx + dx, y + dy), ch, font=f, fill="black")
-            draw.text((cx, y), ch, font=f, fill="white")
-            cx += f.getlength(ch)
-
-    # Name and Guild
+    preferred_large = [FONT_FILE, FONT_CHEROKEE] + [
+        f for f in FONT_CANDIDATES if f not in (FONT_FILE, FONT_CHEROKEE)
+    ]
     text_margin = 80
-    draw_text(AVATAR_SIZE + text_margin, 50, name, font_large, font_large_cherokee, 6)
+    draw_text_fallback(draw, AVATAR_SIZE + text_margin, 50, name, 140, 6, preferred_large)
+
+    sub_parts = []
     if guild:
-        draw_text(AVATAR_SIZE + text_margin, 260, guild, font_small, font_small_cherokee, 5)
+        sub_parts.append(guild)
+    if region:
+        sub_parts.append(region)
+    if br_tier:
+        sub_parts.append(br_tier)
+    sub_parts.append(f"♥ {likes}")
+    subtitle = "  •  ".join(sub_parts)
+    draw_text_fallback(draw, AVATAR_SIZE + text_margin, 260, subtitle, 88, 5, preferred_large)
 
     # 4. Level Section: Aesthetic Transparent Blur
+    font_level = get_font(115, FONT_FILE)
     lvl_text = f"Lvl. {level}"
     bbox_lvl = draw.textbbox((0, 0), lvl_text, font=font_level)
     lw, lh = bbox_lvl[2] - bbox_lvl[0], bbox_lvl[3] - bbox_lvl[1]
@@ -262,11 +362,14 @@ def process_banner_image(data, avatar_bytes, banner_bytes):
     tx = rect_x1 + (box_w - lw) // 2
     ty = rect_y1 + (box_h - lh) // 2 - 15
 
-    s_val = 3
-    for dx in range(-s_val, s_val + 1):
-        for dy in range(-s_val, s_val + 1):
-            draw.text((tx + dx, ty + dy), lvl_text, font=font_level, fill="black")
-    draw.text((tx, ty), lvl_text, font=font_level, fill="white")
+    draw.text(
+        (tx, ty),
+        lvl_text,
+        font=font_level,
+        fill="white",
+        stroke_width=3,
+        stroke_fill="black",
+    )
 
     img_io = io.BytesIO()
     combined.save(img_io, "PNG")
@@ -289,7 +392,7 @@ async def get_banner(uid: str):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error fetching data: {str(e)}")
 
-    if not isinstance(data, dict) or not (data.get("name") or data.get("player") or data.get("uid")):
+    if not isinstance(data, dict) or not (data.get("name") or data.get("player") or data.get("all_fields")):
         raise HTTPException(status_code=404, detail="Player data not found in API response")
 
     fields = extract_player_fields(data)
@@ -298,14 +401,8 @@ async def get_banner(uid: str):
         fetch_banner_bytes(fields["banner_id"]),
     )
 
-    banner_data = {
-        "AccountLevel": fields["AccountLevel"],
-        "AccountName": fields["AccountName"],
-        "GuildName": fields["GuildName"],
-    }
-
     loop = asyncio.get_running_loop()
-    img_io = await loop.run_in_executor(process_pool, process_banner_image, banner_data, avatar, banner)
+    img_io = await loop.run_in_executor(process_pool, process_banner_image, fields, avatar, banner)
     return Response(
         content=img_io.getvalue(),
         media_type="image/png",
