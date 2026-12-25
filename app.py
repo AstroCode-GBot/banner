@@ -32,7 +32,7 @@ FONT_FILE = "Arial-Unicode-Bold.ttf"
 FONT_CHEROKEE = "NotoSansCherokee.ttf"
 
 FONT_CANDIDATES = [
-    "arial_unicode_bold.otf",
+    "Arial-Unicode-Bold.ttf",
     "NotoSansCherokee.ttf",
     "NotoSansSymbols2-Regular.ttf",
     "NotoSansMath-Regular.ttf",
